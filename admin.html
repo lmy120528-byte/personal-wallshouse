@@ -134,9 +134,21 @@
         .visit-card .num { font-size: 26px; font-weight: 800; color: var(--accent); line-height: 1.1; }
         .visit-card .label { font-size: 11px; color: var(--text-muted); margin-top: 6px; }
         .visit-day { display: flex; gap: 14px; align-items: center; font-size: 12px; color: var(--text-muted); padding: 7px 2px; border-bottom: 1px dashed rgba(255,255,255,0.06); }
-        .visit-day .bar { flex: 1; height: 6px; background: rgba(255,255,255,0.04); border-radius: 99px; overflow: hidden; }
+        .visit-day .bar { flex: 1; height: 6px; background: rgba(255,255,255,0.04); border-radius: 99px; overflow: hidden; display: flex; }
         .visit-day .bar i { display: block; height: 100%; background: var(--accent); border-radius: 99px; }
+        .visit-day .bar i.bot { background: rgba(248,113,113,0.55); }
+        .visit-day .bar i.unknown { background: rgba(255,255,255,0.2); }
         .visit-day .v { width: 96px; text-align: right; }
+        .visit-toolbar { flex-wrap: wrap; row-gap: 8px; }
+        .visit-date, .visit-select { background: var(--bg-card); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 5px 9px; font-size: 12px; font-family: inherit; }
+        .visit-date:focus, .visit-select:focus { outline: none; border-color: var(--accent); }
+        .visit-range.active-range { border-color: var(--accent); color: var(--accent); background: rgba(94,234,212,0.08); }
+        .visit-sep { width: 1px; height: 18px; background: var(--border); margin: 0 2px; }
+        .visit-sub { font-size: 12px; color: var(--text-muted); margin: 0 0 8px; letter-spacing: 0.5px; }
+        .visit-kind { font-size: 10px; padding: 1px 8px; border-radius: 100px; border: 1px solid var(--border); }
+        .visit-kind.human { color: var(--accent); border-color: rgba(94,234,212,0.3); }
+        .visit-kind.bot { color: var(--danger); border-color: rgba(248,113,113,0.3); }
+        .visit-kind.unknown { color: #fbbf24; border-color: rgba(251,191,36,0.3); }
 
         /* 会话卡片 */
         .session-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; margin-bottom: 14px; overflow: hidden; transition: border-color 0.2s ease; }
@@ -279,13 +291,27 @@
 
     <!-- ====== 访问统计 ====== -->
     <div id="sectionVisits" style="display:none;">
-        <div class="logs-toolbar">
+        <div class="logs-toolbar visit-toolbar">
+            <button class="btn btn-outline btn-sm visit-range" data-days="0" onclick="setVisitRange(0)">今日</button>
+            <button class="btn btn-outline btn-sm visit-range" data-days="6" onclick="setVisitRange(6)">近 7 天</button>
+            <button class="btn btn-outline btn-sm visit-range" data-days="29" onclick="setVisitRange(29)">近 30 天</button>
+            <button class="btn btn-outline btn-sm visit-range" data-days="-1" onclick="setVisitRange(-1)">全部</button>
+            <span class="visit-sep"></span>
+            <input type="date" id="visitStart" class="visit-date" onchange="loadVisits()">
+            <span style="color:var(--text-muted);font-size:11px;">—</span>
+            <input type="date" id="visitEnd" class="visit-date" onchange="loadVisits()">
+            <select id="visitKind" class="visit-select" onchange="loadVisits()">
+                <option value="all">全部访客</option>
+                <option value="human">只看真人</option>
+                <option value="bot">只看爬虫</option>
+                <option value="unknown">只看未知</option>
+            </select>
             <button class="btn btn-outline btn-sm" onclick="loadVisits()">🔄 刷新</button>
-            <span class="log-api-hint">数据来自 rag-backend/visit_logs.jsonl</span>
         </div>
         <div class="visit-cards" id="visitCards"></div>
-        <div id="visitDays" style="margin-bottom:24px;"></div>
-        <div style="font-size:12px; color:var(--text-muted); margin-bottom:10px; letter-spacing:0.5px;">最近访问明细</div>
+        <div id="visitDays" style="margin-bottom:20px;"></div>
+        <div id="visitPaths" style="margin-bottom:24px;"></div>
+        <div style="font-size:12px; color:var(--text-muted); margin-bottom:10px; letter-spacing:0.5px;">访问明细</div>
         <div id="visitsContainer">
             <div class="log-empty">加载中...</div>
         </div>
@@ -955,7 +981,13 @@
             document.getElementById('sectionVisits').style.display = tab === 'visits' ? '' : 'none';
             document.getElementById('sectionPrompt').style.display = tab === 'prompt' ? '' : 'none';
             if (tab === 'logs') loadLogs();
-            if (tab === 'visits') loadVisits();
+            if (tab === 'visits') {
+                if (!document.getElementById('visitStart').value) {
+                    setVisitRange(29);   // 首次进入默认近 30 天
+                } else {
+                    loadVisits();
+                }
+            }
             if (tab === 'prompt') loadPrompt();
         };
 
@@ -1024,13 +1056,46 @@
         };
 
         // ===== 访问统计 =====
+        function fmtVisitDate(d) {
+            var m = ('0' + (d.getMonth() + 1)).slice(-2);
+            var day = ('0' + d.getDate()).slice(-2);
+            return d.getFullYear() + '-' + m + '-' + day;
+        }
+
+        window.setVisitRange = function(daysBack) {
+            var end = new Date();
+            var start = new Date();
+            if (daysBack < 0) {
+                start = new Date(2020, 0, 1);   // 全部：覆盖所有历史记录
+            } else {
+                start.setDate(end.getDate() - daysBack);
+            }
+            document.getElementById('visitStart').value = fmtVisitDate(start);
+            document.getElementById('visitEnd').value = fmtVisitDate(end);
+            var btns = document.querySelectorAll('.visit-range');
+            for (var i = 0; i < btns.length; i++) {
+                btns[i].classList.toggle('active-range',
+                    Number(btns[i].getAttribute('data-days')) === daysBack);
+            }
+            loadVisits();
+        };
+
         window.loadVisits = function() {
             var container = document.getElementById('visitsContainer');
             container.innerHTML = '<div class="log-empty"><span class="spinner"></span> 加载中...</div>';
             document.getElementById('visitCards').innerHTML = '';
             document.getElementById('visitDays').innerHTML = '';
+            document.getElementById('visitPaths').innerHTML = '';
 
-            fetch(isLocalAdmin() ? 'http://localhost:8000/visit/stats?limit=100' : getApiPrefix() + '/visit/stats?limit=100')
+            var s = document.getElementById('visitStart').value;
+            var e = document.getElementById('visitEnd').value;
+            var k = document.getElementById('visitKind').value;
+            var base = isLocalAdmin() ? 'http://localhost:8000' : getApiPrefix();
+            var qs = '/visit/stats?limit=100&kind=' + encodeURIComponent(k)
+                + (s ? '&start=' + encodeURIComponent(s) : '')
+                + (e ? '&end=' + encodeURIComponent(e) : '');
+
+            fetch(base + qs)
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     if (data.error) {
@@ -1050,51 +1115,73 @@
             });
         }
 
-        function deviceOf(ua) {
-            ua = (ua || '').toLowerCase();
-            if (/bot|spider|crawl|slurp|bingpreview|headless/.test(ua)) return '🤖 爬虫';
-            if (/mobile|android|iphone|ipad/.test(ua)) return '📱 手机';
-            return '💻 电脑';
+        function kindLabel(k) {
+            return k === 'human' ? '👤 真人' : (k === 'bot' ? '🤖 爬虫' : '❓ 未知');
         }
 
         function renderVisitStats(data) {
-            document.getElementById('visitCards').innerHTML =
-                '<div class="visit-card"><div class="num">' + data.today_views + '</div><div class="label">今日浏览量</div></div>' +
-                '<div class="visit-card"><div class="num">' + data.today_uv + '</div><div class="label">今日访客（去重 IP）</div></div>' +
-                '<div class="visit-card"><div class="num">' + data.week_views + '</div><div class="label">近 7 天浏览量</div></div>' +
-                '<div class="visit-card"><div class="num">' + data.total + '</div><div class="label">累计浏览量 · ' + data.total_uv + ' 位访客</div></div>';
+            var cards = [
+                [data.views, '浏览量'],
+                [data.uv, '访客数（去重 IP）'],
+                [data.human_views, '👤 真人浏览'],
+                [data.bot_views, '🤖 爬虫浏览']
+            ];
+            document.getElementById('visitCards').innerHTML = cards.map(function(c) {
+                return '<div class="visit-card"><div class="num">' + c[0] + '</div><div class="label">' + c[1] + '</div></div>';
+            }).join('');
 
             var days = data.days || [];
             var daysBox = document.getElementById('visitDays');
             if (days.length === 0) {
-                daysBox.innerHTML = '<div class="log-empty">还没有访问记录。有人打开网站后，这里会出现数据。</div>';
+                daysBox.innerHTML = '<div class="log-empty">该时间段没有访问记录。</div>';
             } else {
                 var maxViews = Math.max.apply(null, days.map(function(d) { return d.views; }));
-                daysBox.innerHTML = days.map(function(d) {
-                    var pct = Math.max(4, Math.round(d.views / maxViews * 100));
+                daysBox.innerHTML = '<div class="visit-sub">每日趋势（绿=真人 · 红=爬虫 · 灰=未知）</div>' + days.map(function(d) {
+                    var pH = maxViews ? Math.round(d.human / maxViews * 100) : 0;
+                    var pB = maxViews ? Math.round(d.bot / maxViews * 100) : 0;
+                    var pU = maxViews ? Math.round(((d.views - d.human - d.bot) / maxViews) * 100) : 0;
                     return '<div class="visit-day"><span style="width:88px;">' + escVisit(d.date.slice(5)) + '</span>' +
-                        '<span class="bar"><i style="width:' + pct + '%"></i></span>' +
+                        '<span class="bar">' +
+                            '<i style="width:' + pH + '%"></i>' +
+                            '<i class="bot" style="width:' + pB + '%"></i>' +
+                            '<i class="unknown" style="width:' + pU + '%"></i>' +
+                        '</span>' +
                         '<span class="v">' + d.views + ' 次 · ' + d.uv + ' 人</span></div>';
+                }).join('');
+            }
+
+            var pathsBox = document.getElementById('visitPaths');
+            var paths = data.paths || [];
+            if (paths.length === 0) {
+                pathsBox.innerHTML = '';
+            } else {
+                pathsBox.innerHTML = '<div class="visit-sub">页面排行</div>' + paths.map(function(p, i) {
+                    return '<div class="visit-day"><span style="width:22px;">' + (i + 1) + '</span>' +
+                        '<span style="flex:1; color:var(--text);">' + escVisit(p.path) + '</span>' +
+                        '<span class="v">' + p.views + ' 次</span></div>';
                 }).join('');
             }
 
             var recent = data.recent || [];
             var container = document.getElementById('visitsContainer');
             if (recent.length === 0) {
-                container.innerHTML = '<div class="log-empty">暂无访问明细。</div>';
+                container.innerHTML = '<div class="log-empty">该时间段暂无明细。</div>';
                 return;
             }
-            container.innerHTML = recent.map(function(v) {
-                return '<div class="log-item">' +
-                    '<div class="log-meta">' +
-                        '<span>' + escVisit(v.time) + '</span>' +
-                        '<span class="log-ip">' + escVisit(v.ip) + '</span>' +
-                        '<span>' + deviceOf(v.ua) + '</span>' +
-                        '<span>' + escVisit(v.path || '/') + '</span>' +
-                    '</div>' +
-                    (v.referer ? '<div class="log-a">来源：' + escVisit(v.referer) + '</div>' : '') +
-                '</div>';
-            }).join('');
+            container.innerHTML = '<div class="visit-sub">' + escVisit(data.start) + ' ~ ' + escVisit(data.end) +
+                ' · 全部记录 ' + data.all_total + ' 条</div>' +
+                recent.map(function(v) {
+                    var kb = v.kind || 'unknown';
+                    return '<div class="log-item">' +
+                        '<div class="log-meta">' +
+                            '<span>' + escVisit(v.time) + '</span>' +
+                            '<span class="visit-kind ' + kb + '">' + kindLabel(kb) + '</span>' +
+                            '<span class="log-ip">' + escVisit(v.ip) + '</span>' +
+                            '<span>' + escVisit(v.path || '/') + '</span>' +
+                        '</div>' +
+                        (v.referer ? '<div class="log-a">来源：' + escVisit(v.referer) + '</div>' : '') +
+                    '</div>';
+                }).join('');
         }
 
         function renderLogs(logs) {

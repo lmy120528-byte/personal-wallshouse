@@ -475,6 +475,44 @@ def get_client_ip(request):
     return request.client.host if request.client else "unknown"
 
 
+# 常见爬虫 / 脚本 UA 特征（小写匹配）
+BOT_UA_PATTERNS = (
+    "bot", "spider", "crawl", "slurp", "bingpreview", "headless",
+    "python-requests", "python-urllib", "curl/", "wget", "go-http-client",
+    "okhttp", "scrapy", "httpclient", "node-fetch", "axios",
+    "facebookexternalhit", "telegrambot", "whatsapp", "semrush", "ahrefs",
+    "dotbot", "yandex", "baiduspider", "sogou", "yisou", "360spider",
+    "bytespider", "applebot", "petalbot", "gptbot", "ccbot", "claudebot",
+    "perplexity", "amazonbot", "mj12bot", "dataforseo", "uptime", "pingdom",
+    "lighthouse", "phantomjs", "selenium",
+)
+BROWSER_UA_MARKS = ("mozilla/", "chrome/", "safari/", "firefox/", "edg/", "crios/", "fxios/")
+
+
+def classify_visitor(ua, request=None):
+    """判断访客类型：human（真人）/ bot（爬虫）/ unknown（无法判断）
+
+    两层判断（2026-11-14）：
+    1) UA 命中已知爬虫/脚本特征，或根本没有 UA → bot
+    2) UA 像真实浏览器时，再看请求头：真实浏览器执行 JS 打点会自动带
+       Sec-Fetch-* / Accept-Language；脚本伪造 UA 容易，伪造整套浏览器请求头很难。
+       带这些头 → human，不带 → unknown
+    老日志没存 kind，读取时只用 UA 兜底（浏览器 UA 视为 human）
+    """
+    ua_l = (ua or "").lower().strip()
+    if not ua_l:
+        return "bot"
+    if any(p in ua_l for p in BOT_UA_PATTERNS):
+        return "bot"
+    if not any(m in ua_l for m in BROWSER_UA_MARKS):
+        return "bot"
+    if request is None:
+        return "human"
+    if request.headers.get("sec-fetch-site") or request.headers.get("accept-language"):
+        return "human"
+    return "unknown"
+
+
 @app.post("/visit")
 async def record_visit(request: Request):
     """记录一次页面访问
@@ -492,12 +530,14 @@ async def record_visit(request: Request):
     except Exception:
         pass
 
+    ua = request.headers.get("user-agent", "")
     entry = {
         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "ip": get_client_ip(request),
         "path": path,
         "referer": request.headers.get("referer", "")[:300],
-        "ua": request.headers.get("user-agent", "")[:400],
+        "ua": ua[:400],
+        "kind": classify_visitor(ua, request),  # human / bot / unknown
     }
     try:
         with open(VISIT_LOG_FILE, "a", encoding="utf-8") as f:
@@ -508,8 +548,12 @@ async def record_visit(request: Request):
 
 
 @app.get("/visit/stats")
-def visit_stats(limit: int = 100):
-    """访问统计汇总：累计 / 今日 / 近 7 天 / 近 14 天按天明细 / 最近 N 条"""
+def visit_stats(start: str = "", end: str = "", kind: str = "all", limit: int = 100):
+    """访问统计：支持日期范围 + 访客类型筛选
+
+    start / end：YYYY-MM-DD，不传默认近 30 天
+    kind：all / human / bot / unknown
+    """
     logs = []
     try:
         if os.path.exists(VISIT_LOG_FILE):
@@ -525,40 +569,78 @@ def visit_stats(limit: int = 100):
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
-    today = datetime.now().strftime("%Y-%m-%d")
-    week_start = (datetime.now() - timedelta(days=6)).strftime("%Y-%m-%d")
-
-    # 按天聚合：views = 浏览量，ips = 去重访客（UV）
-    by_day = {}
+    # 老日志没有 kind 字段，读取时用 UA 兜底补齐
     for item in logs:
-        d = (item.get("time") or "")[:10]
-        if not d:
-            continue
-        bucket = by_day.setdefault(d, {"date": d, "views": 0, "ips": set()})
-        bucket["views"] += 1
-        bucket["ips"].add(item.get("ip", ""))
+        if not item.get("kind"):
+            item["kind"] = classify_visitor(item.get("ua", ""))
 
-    days = [
-        {"date": d, "views": by_day[d]["views"], "uv": len(by_day[d]["ips"])}
-        for d in sorted(by_day.keys(), reverse=True)[:14]
-    ]
+    today = datetime.now().date()
+    start = (start or (today - timedelta(days=29)).strftime("%Y-%m-%d"))[:10]
+    end = (end or today.strftime("%Y-%m-%d"))[:10]
 
-    week_ips = set()
-    week_views = 0
-    for d, v in by_day.items():
-        if d >= week_start:
-            week_views += v["views"]
-            week_ips |= v["ips"]
+    def in_range(x):
+        d = (x.get("time") or "")[:10]
+        return bool(d) and start <= d <= end
+
+    ranged = [x for x in logs if in_range(x)]
+    filtered = [x for x in ranged if kind == "all" or x.get("kind") == kind]
+
+    # 按天聚合：views 浏览量 / ips 去重访客 / human·bot 分类计数
+    by_day = {}
+    for item in filtered:
+        d = item["time"][:10]
+        b = by_day.setdefault(d, {"views": 0, "ips": set(), "human": 0, "bot": 0})
+        b["views"] += 1
+        b["ips"].add(item.get("ip", ""))
+        if item.get("kind") == "human":
+            b["human"] += 1
+        elif item.get("kind") == "bot":
+            b["bot"] += 1
+
+    # 范围 ≤ 90 天时补零保证趋势连续；更大范围只返回有数据的日期
+    try:
+        d0 = datetime.strptime(start, "%Y-%m-%d").date()
+        d1 = datetime.strptime(end, "%Y-%m-%d").date()
+        span = (d1 - d0).days
+    except Exception:
+        span = 9999
+    if 0 <= span <= 90:
+        days = []
+        cur = d0
+        while cur <= d1:
+            ds = cur.strftime("%Y-%m-%d")
+            b = by_day.get(ds, {"views": 0, "ips": set(), "human": 0, "bot": 0})
+            days.append({"date": ds, "views": b["views"], "uv": len(b["ips"]),
+                         "human": b["human"], "bot": b["bot"]})
+            cur += timedelta(days=1)
+    else:
+        days = [
+            {"date": d, "views": by_day[d]["views"], "uv": len(by_day[d]["ips"]),
+             "human": by_day[d]["human"], "bot": by_day[d]["bot"]}
+            for d in sorted(by_day.keys())
+        ]
+
+    # 页面排行
+    path_count = {}
+    for item in filtered:
+        p = item.get("path") or "/"
+        path_count[p] = path_count.get(p, 0) + 1
+    paths = [{"path": k, "views": v} for k, v in sorted(path_count.items(), key=lambda x: -x[1])[:8]]
 
     return JSONResponse({
-        "total": len(logs),
-        "total_uv": len(set(item.get("ip", "") for item in logs)),
-        "today_views": by_day.get(today, {}).get("views", 0),
-        "today_uv": len(by_day.get(today, {}).get("ips", set())),
-        "week_views": week_views,
-        "week_uv": len(week_ips),
+        "start": start,
+        "end": end,
+        "kind": kind,
+        "views": len(filtered),
+        "uv": len(set(x.get("ip", "") for x in filtered)),
+        # 真人/爬虫数量始终按日期范围统计（不受类型筛选影响），方便对比
+        "human_views": sum(1 for x in ranged if x.get("kind") == "human"),
+        "bot_views": sum(1 for x in ranged if x.get("kind") == "bot"),
+        "unknown_views": sum(1 for x in ranged if x.get("kind") == "unknown"),
+        "all_total": len(logs),
         "days": days,
-        "recent": logs[-limit:][::-1],
+        "paths": paths,
+        "recent": filtered[-limit:][::-1],
     })
 
 
