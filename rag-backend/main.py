@@ -16,7 +16,7 @@ import ssl
 import http.client
 import urllib.request
 import urllib.error
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
 # 强制离线加载 Embedding 模型（2026-10-18）：
@@ -37,6 +37,7 @@ DEEPSEEK_API = "https://api.deepseek.com/v1/chat/completions"
 MAX_RETRIEVED = 8      # 每次最多检索几条知识
 MAX_HISTORY = 6         # 对话历史最多保留几轮（单数会取整）
 LOG_FILE = os.path.join(os.path.dirname(__file__), "chat_logs.jsonl")  # 对话日志
+VISIT_LOG_FILE = os.path.join(os.path.dirname(__file__), "visit_logs.jsonl")  # 访问统计日志
 DEEPSEEK_KEY = os.environ.get("DEEPSEEK_API_KEY", "")  # 从环境变量读取，不给前端暴露
 
 # ============================================================
@@ -458,6 +459,107 @@ def view_logs(limit: int = 50):
         return JSONResponse({"total": len(logs), "logs": logs[-limit:][::-1]})
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
+
+
+# ---- 访问统计（2026-11-14）----
+# 前端页面加载时用 sendBeacon 打一个点，这里记录「时间 + IP + 页面 + 来源 + 浏览器」。
+# 自建轻量统计：不依赖第三方服务，不采集任何访客身份信息。
+def get_client_ip(request):
+    """取真实访客 IP：nginx 会把真实 IP 放进 X-Forwarded-For / X-Real-IP"""
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    xri = request.headers.get("x-real-ip", "")
+    if xri:
+        return xri.strip()
+    return request.client.host if request.client else "unknown"
+
+
+@app.post("/visit")
+async def record_visit(request: Request):
+    """记录一次页面访问
+
+    注意：sendBeacon 发字符串时 Content-Type 是 text/plain（浏览器视为简单请求，不触发预检），
+    所以这里手动解析 body，兼容 text/plain 与 application/json 两种来源。
+    """
+    path = "/"
+    try:
+        raw = await request.body()
+        if raw:
+            data = json.loads(raw.decode("utf-8", "ignore"))
+            if isinstance(data, dict):
+                path = str(data.get("path") or "/")[:200]
+    except Exception:
+        pass
+
+    entry = {
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "ip": get_client_ip(request),
+        "path": path,
+        "referer": request.headers.get("referer", "")[:300],
+        "ua": request.headers.get("user-agent", "")[:400],
+    }
+    try:
+        with open(VISIT_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception as e:
+        print(f"[visit] 写入失败: {e}")
+    return {"ok": True}
+
+
+@app.get("/visit/stats")
+def visit_stats(limit: int = 100):
+    """访问统计汇总：累计 / 今日 / 近 7 天 / 近 14 天按天明细 / 最近 N 条"""
+    logs = []
+    try:
+        if os.path.exists(VISIT_LOG_FILE):
+            with open(VISIT_LOG_FILE, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        logs.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    week_start = (datetime.now() - timedelta(days=6)).strftime("%Y-%m-%d")
+
+    # 按天聚合：views = 浏览量，ips = 去重访客（UV）
+    by_day = {}
+    for item in logs:
+        d = (item.get("time") or "")[:10]
+        if not d:
+            continue
+        bucket = by_day.setdefault(d, {"date": d, "views": 0, "ips": set()})
+        bucket["views"] += 1
+        bucket["ips"].add(item.get("ip", ""))
+
+    days = [
+        {"date": d, "views": by_day[d]["views"], "uv": len(by_day[d]["ips"])}
+        for d in sorted(by_day.keys(), reverse=True)[:14]
+    ]
+
+    week_ips = set()
+    week_views = 0
+    for d, v in by_day.items():
+        if d >= week_start:
+            week_views += v["views"]
+            week_ips |= v["ips"]
+
+    return JSONResponse({
+        "total": len(logs),
+        "total_uv": len(set(item.get("ip", "") for item in logs)),
+        "today_views": by_day.get(today, {}).get("views", 0),
+        "today_uv": len(by_day.get(today, {}).get("ips", set())),
+        "week_views": week_views,
+        "week_uv": len(week_ips),
+        "days": days,
+        "recent": logs[-limit:][::-1],
+    })
 
 
 # ---- 文章分析（服务器版管理后台用） ----

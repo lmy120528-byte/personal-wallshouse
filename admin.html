@@ -128,6 +128,16 @@
         .log-sources { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 8px; }
         .log-src { font-size: 10px; padding: 2px 8px; border-radius: 100px; background: rgba(255,255,255,0.04); color: var(--text-muted); border: 1px solid rgba(255,255,255,0.06); }
 
+        /* 访问统计 */
+        .visit-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 20px; }
+        .visit-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+        .visit-card .num { font-size: 26px; font-weight: 800; color: var(--accent); line-height: 1.1; }
+        .visit-card .label { font-size: 11px; color: var(--text-muted); margin-top: 6px; }
+        .visit-day { display: flex; gap: 14px; align-items: center; font-size: 12px; color: var(--text-muted); padding: 7px 2px; border-bottom: 1px dashed rgba(255,255,255,0.06); }
+        .visit-day .bar { flex: 1; height: 6px; background: rgba(255,255,255,0.04); border-radius: 99px; overflow: hidden; }
+        .visit-day .bar i { display: block; height: 100%; background: var(--accent); border-radius: 99px; }
+        .visit-day .v { width: 96px; text-align: right; }
+
         /* 会话卡片 */
         .session-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; margin-bottom: 14px; overflow: hidden; transition: border-color 0.2s ease; }
         .session-card:hover { border-color: rgba(255,255,255,0.14); }
@@ -167,6 +177,7 @@
         <div class="admin-tabs">
             <button class="admin-tab active" id="tabArticles" onclick="switchTab('articles')">文章管理</button>
             <button class="admin-tab" id="tabLogs" onclick="switchTab('logs')">Agent 会话记录</button>
+            <button class="admin-tab" id="tabVisits" onclick="switchTab('visits')">访问统计</button>
             <button class="admin-tab" id="tabPrompt" onclick="switchTab('prompt')">System Prompt</button>
         </div>
         <div class="header-actions">
@@ -262,6 +273,20 @@
             <span class="log-api-hint">数据来自 rag-backend/chat_logs.jsonl</span>
         </div>
         <div id="logsContainer">
+            <div class="log-empty">加载中...</div>
+        </div>
+    </div>
+
+    <!-- ====== 访问统计 ====== -->
+    <div id="sectionVisits" style="display:none;">
+        <div class="logs-toolbar">
+            <button class="btn btn-outline btn-sm" onclick="loadVisits()">🔄 刷新</button>
+            <span class="log-api-hint">数据来自 rag-backend/visit_logs.jsonl</span>
+        </div>
+        <div class="visit-cards" id="visitCards"></div>
+        <div id="visitDays" style="margin-bottom:24px;"></div>
+        <div style="font-size:12px; color:var(--text-muted); margin-bottom:10px; letter-spacing:0.5px;">最近访问明细</div>
+        <div id="visitsContainer">
             <div class="log-empty">加载中...</div>
         </div>
     </div>
@@ -923,11 +948,14 @@
             currentTab = tab;
             document.getElementById('tabArticles').classList.toggle('active', tab === 'articles');
             document.getElementById('tabLogs').classList.toggle('active', tab === 'logs');
+            document.getElementById('tabVisits').classList.toggle('active', tab === 'visits');
             document.getElementById('tabPrompt').classList.toggle('active', tab === 'prompt');
             document.getElementById('sectionArticles').style.display = tab === 'articles' ? '' : 'none';
             document.getElementById('sectionLogs').style.display = tab === 'logs' ? '' : 'none';
+            document.getElementById('sectionVisits').style.display = tab === 'visits' ? '' : 'none';
             document.getElementById('sectionPrompt').style.display = tab === 'prompt' ? '' : 'none';
             if (tab === 'logs') loadLogs();
+            if (tab === 'visits') loadVisits();
             if (tab === 'prompt') loadPrompt();
         };
 
@@ -994,6 +1022,80 @@
                     container.innerHTML = '<div class="log-empty">加载失败：' + err.message + '<br><br>请确认后端已启动（python3 rag-backend/main.py）</div>';
                 });
         };
+
+        // ===== 访问统计 =====
+        window.loadVisits = function() {
+            var container = document.getElementById('visitsContainer');
+            container.innerHTML = '<div class="log-empty"><span class="spinner"></span> 加载中...</div>';
+            document.getElementById('visitCards').innerHTML = '';
+            document.getElementById('visitDays').innerHTML = '';
+
+            fetch(isLocalAdmin() ? 'http://localhost:8000/visit/stats?limit=100' : getApiPrefix() + '/visit/stats?limit=100')
+                .then(function(r) { return r.json(); })
+                .then(function(data) {
+                    if (data.error) {
+                        container.innerHTML = '<div class="log-empty">加载失败：' + escVisit(data.error) + '</div>';
+                        return;
+                    }
+                    renderVisitStats(data);
+                })
+                .catch(function(err) {
+                    container.innerHTML = '<div class="log-empty">加载失败：' + escVisit(err.message) + '<br><br>请确认后端已启动（python3 rag-backend/main.py）</div>';
+                });
+        };
+
+        function escVisit(s) {
+            return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+                return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+            });
+        }
+
+        function deviceOf(ua) {
+            ua = (ua || '').toLowerCase();
+            if (/bot|spider|crawl|slurp|bingpreview|headless/.test(ua)) return '🤖 爬虫';
+            if (/mobile|android|iphone|ipad/.test(ua)) return '📱 手机';
+            return '💻 电脑';
+        }
+
+        function renderVisitStats(data) {
+            document.getElementById('visitCards').innerHTML =
+                '<div class="visit-card"><div class="num">' + data.today_views + '</div><div class="label">今日浏览量</div></div>' +
+                '<div class="visit-card"><div class="num">' + data.today_uv + '</div><div class="label">今日访客（去重 IP）</div></div>' +
+                '<div class="visit-card"><div class="num">' + data.week_views + '</div><div class="label">近 7 天浏览量</div></div>' +
+                '<div class="visit-card"><div class="num">' + data.total + '</div><div class="label">累计浏览量 · ' + data.total_uv + ' 位访客</div></div>';
+
+            var days = data.days || [];
+            var daysBox = document.getElementById('visitDays');
+            if (days.length === 0) {
+                daysBox.innerHTML = '<div class="log-empty">还没有访问记录。有人打开网站后，这里会出现数据。</div>';
+            } else {
+                var maxViews = Math.max.apply(null, days.map(function(d) { return d.views; }));
+                daysBox.innerHTML = days.map(function(d) {
+                    var pct = Math.max(4, Math.round(d.views / maxViews * 100));
+                    return '<div class="visit-day"><span style="width:88px;">' + escVisit(d.date.slice(5)) + '</span>' +
+                        '<span class="bar"><i style="width:' + pct + '%"></i></span>' +
+                        '<span class="v">' + d.views + ' 次 · ' + d.uv + ' 人</span></div>';
+                }).join('');
+            }
+
+            var recent = data.recent || [];
+            var container = document.getElementById('visitsContainer');
+            if (recent.length === 0) {
+                container.innerHTML = '<div class="log-empty">暂无访问明细。</div>';
+                return;
+            }
+            container.innerHTML = recent.map(function(v) {
+                return '<div class="log-item">' +
+                    '<div class="log-meta">' +
+                        '<span>' + escVisit(v.time) + '</span>' +
+                        '<span class="log-ip">' + escVisit(v.ip) + '</span>' +
+                        '<span>' + deviceOf(v.ua) + '</span>' +
+                        '<span>' + escVisit(v.path || '/') + '</span>' +
+                    '</div>' +
+                    (v.referer ? '<div class="log-a">来源：' + escVisit(v.referer) + '</div>' : '') +
+                '</div>';
+            }).join('');
+        }
 
         function renderLogs(logs) {
             var container = document.getElementById('logsContainer');

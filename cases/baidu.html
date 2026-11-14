@@ -208,5 +208,23 @@
         <p>© 2026 张强 · AI 时代的产品 Builder 与翻译官</p>
         <p><a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener">京ICP备2026063162号-2</a></p>
     </footer>
+
+    <!-- 访问统计（2026-11-14）：页面加载时向后端记录一次访问，供管理后台查看；失败静默，不影响页面 -->
+    <script>
+        (function () {
+            try {
+                var api = (location.hostname === 'localhost' || location.hostname === '127.0.0.1')
+                    ? 'http://localhost:8000'
+                    : (location.hostname === 'personal.sevenpick.com.cn' ? '/api' : '/personal/api');
+                var data = JSON.stringify({ path: location.pathname });
+                if (navigator.sendBeacon) {
+                    // 发纯字符串：浏览器视为简单请求（不触发跨域预检），最稳
+                    navigator.sendBeacon(api + '/visit', data);
+                } else {
+                    fetch(api + '/visit', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: data, keepalive: true });
+                }
+            } catch (e) {}
+        })();
+    </script>
 </body>
 </html>
