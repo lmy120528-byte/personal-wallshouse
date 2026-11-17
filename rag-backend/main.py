@@ -41,6 +41,51 @@ VISIT_LOG_FILE = os.path.join(os.path.dirname(__file__), "visit_logs.jsonl")  # 
 DEEPSEEK_KEY = os.environ.get("DEEPSEEK_API_KEY", "")  # 从环境变量读取，不给前端暴露
 
 # ============================================================
+# 安全防护（2026-11-17）
+# ============================================================
+# 管理口令：保护提示词/日志/统计/索引等管理接口。
+# 服务器 .env 配置 ADMIN_TOKEN；本机直连（无反向代理）视为开发环境放行；
+# 服务器未配置口令时，对外部请求一律拒绝（fail-closed，宁可全拦不留裸奔）。
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
+
+# 聊天限流：公开聊天接口防被当免费大模型白嫖（2026-10-24 出现过 Tor 出口薅 API）
+CHAT_RATE_LIMITS = {}   # ip -> [请求时间...]
+CHAT_WINDOW_SEC = 600   # 10 分钟窗口
+CHAT_WINDOW_MAX = 12    # 窗口内最多 12 次
+CHAT_DAY_MAX = 120      # 每天最多 120 次
+
+
+def _is_local_ip(ip):
+    return ip in ("127.0.0.1", "::1", "localhost")
+
+
+def require_admin(request):
+    """校验管理口令。返回 None 表示通过，否则返回应直接返回的 Response。"""
+    ip = get_client_ip(request)
+    if _is_local_ip(ip):
+        return None
+    if not ADMIN_TOKEN:
+        return JSONResponse({"error": "服务端未配置管理口令"}, status_code=403)
+    if request.headers.get("x-admin-token", "") != ADMIN_TOKEN:
+        return JSONResponse({"error": "管理口令无效"}, status_code=401)
+    return None
+
+
+def chat_rate_ok(ip):
+    """聊天限流：滑动窗口 + 每日上限。返回 True 放行，False 拒绝。"""
+    now = datetime.now()
+    day_hits = [t for t in CHAT_RATE_LIMITS.get(ip, []) if (now - t).total_seconds() < 86400]
+    window_hits = [t for t in day_hits if (now - t).total_seconds() < CHAT_WINDOW_SEC]
+    if len(window_hits) >= CHAT_WINDOW_MAX or len(day_hits) >= CHAT_DAY_MAX:
+        CHAT_RATE_LIMITS[ip] = day_hits
+        return False
+    day_hits.append(now)
+    CHAT_RATE_LIMITS[ip] = day_hits
+    if len(CHAT_RATE_LIMITS) > 10000:   # 防内存膨胀
+        CHAT_RATE_LIMITS.clear()
+    return True
+
+# ============================================================
 # System Prompt —— Agent 人格定义
 # ============================================================
 # ---- System Prompt 管理 ----
@@ -223,6 +268,9 @@ def root():
 def chat(req: ChatRequest, request: Request):
     """聊天接口：接收问题，返回回答"""
 
+    if not chat_rate_ok(get_client_ip(request)):
+        return JSONResponse({"error": "请求过于频繁，请稍后再试"}, status_code=429)
+
     if not DEEPSEEK_KEY:
         return ChatResponse(answer="服务未配置 API Key，请联系站长。")
 
@@ -321,6 +369,9 @@ def stream_deepseek(messages, api_key):
 def chat_stream(req: ChatRequest, request: Request):
     """流式聊天接口：逐字返回回答"""
 
+    if not chat_rate_ok(get_client_ip(request)):
+        return JSONResponse({"error": "请求过于频繁，请稍后再试"}, status_code=429)
+
     if not DEEPSEEK_KEY:
         return StreamingResponse(
             iter([f"data: {json.dumps({'type': 'error', 'error': '服务未配置 API Key，请联系站长。'}, ensure_ascii=False)}\n\n"]),
@@ -414,21 +465,30 @@ class PromptUpdate(BaseModel):
     content: str
 
 @app.get("/system-prompt")
-def get_prompt():
-    """获取当前 System Prompt"""
+def get_prompt(request: Request):
+    """获取当前 System Prompt（需管理口令）"""
+    err = require_admin(request)
+    if err:
+        return err
     return {"content": load_system_prompt()}
 
 @app.post("/system-prompt")
-def update_prompt(req: PromptUpdate):
-    """更新 System Prompt（动态生效，无需重启）"""
+def update_prompt(req: PromptUpdate, request: Request):
+    """更新 System Prompt（动态生效，无需重启；需管理口令）"""
+    err = require_admin(request)
+    if err:
+        return err
     save_system_prompt(req.content)
     return {"ok": True, "length": len(req.content)}
 
 
 # ---- 索引热重载 ----
 @app.post("/reload-index")
-def reload_index():
-    """热重载 TF-IDF 索引（知识库更新后调用，无需重启服务）"""
+def reload_index(request: Request):
+    """热重载 TF-IDF 索引（知识库更新后调用，无需重启服务；需管理口令）"""
+    err = require_admin(request)
+    if err:
+        return err
     try:
         before = len(retriever.chunks) if retriever.chunks else 0
         retriever.load()
@@ -442,8 +502,11 @@ def reload_index():
 
 # ---- 日志查看 ----
 @app.get("/chat/logs")
-def view_logs(limit: int = 50):
-    """查看最近的对话日志"""
+def view_logs(request: Request, limit: int = 50):
+    """查看最近的对话日志（需管理口令）"""
+    err = require_admin(request)
+    if err:
+        return err
     logs = []
     try:
         if os.path.exists(LOG_FILE):
@@ -548,12 +611,15 @@ async def record_visit(request: Request):
 
 
 @app.get("/visit/stats")
-def visit_stats(start: str = "", end: str = "", kind: str = "all", limit: int = 100):
-    """访问统计：支持日期范围 + 访客类型筛选
+def visit_stats(request: Request, start: str = "", end: str = "", kind: str = "all", limit: int = 100):
+    """访问统计：支持日期范围 + 访客类型筛选（需管理口令）
 
     start / end：YYYY-MM-DD，不传默认近 30 天
     kind：all / human / bot / unknown
     """
+    err = require_admin(request)
+    if err:
+        return err
     logs = []
     try:
         if os.path.exists(VISIT_LOG_FILE):
@@ -653,8 +719,11 @@ class AnalyzeRequest(BaseModel):
     messages: list = []
 
 @app.post("/analyze")
-def analyze(req: AnalyzeRequest):
-    """转发文章分析请求到 DeepSeek。api_key 优先取请求体，回退服务器环境变量。"""
+def analyze(req: AnalyzeRequest, request: Request):
+    """转发文章分析请求到 DeepSeek。api_key 优先取请求体，回退服务器环境变量。（需管理口令）"""
+    err = require_admin(request)
+    if err:
+        return err
     api_key = (req.api_key or "").strip() or DEEPSEEK_KEY
     if not api_key:
         return JSONResponse(
@@ -690,12 +759,15 @@ class ServerKeyRequest(BaseModel):
     api_key: str = ""
 
 @app.get("/server-key")
-def get_server_key_status():
-    """只返回是否已配置，绝不返回 Key 本身。供管理后台显示状态。"""
+def get_server_key_status(request: Request):
+    """只返回是否已配置，绝不返回 Key 本身。供管理后台显示状态。（需管理口令）"""
+    err = require_admin(request)
+    if err:
+        return err
     return {"configured": bool(DEEPSEEK_KEY)}
 
 @app.post("/server-key")
-def set_server_key(req: ServerKeyRequest):
+def set_server_key(req: ServerKeyRequest, request: Request):
     """O 端配置服务器 DeepSeek Key：
     首次配置（当前无 Key）→ 写入 .env 并热更新内存，数字分身立即可用；
     已有 Key → 拒绝覆盖，防止接口被他人滥用篡改（更换需 SSH 修改 .env）。"""
