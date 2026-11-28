@@ -547,7 +547,7 @@ BOT_UA_PATTERNS = (
     "dotbot", "yandex", "baiduspider", "sogou", "yisou", "360spider",
     "bytespider", "applebot", "petalbot", "gptbot", "ccbot", "claudebot",
     "perplexity", "amazonbot", "mj12bot", "dataforseo", "uptime", "pingdom",
-    "lighthouse", "phantomjs", "selenium",
+    "lighthouse", "phantomjs", "selenium", "censys",
 )
 BROWSER_UA_MARKS = ("mozilla/", "chrome/", "safari/", "firefox/", "edg/", "crios/", "fxios/")
 
